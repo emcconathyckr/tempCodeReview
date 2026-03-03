@@ -1,0 +1,33 @@
+{
+    "statusCode": 200,
+    "headers": {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+        "detail-type": "runJob",
+        "source": "JAMSscheduler",
+        "job": {
+            "type": "AWS Lambda Firehose",
+            "history": [
+                "extract.inventoryjournal.succeeded",
+                "load.inventoryjournal.succeeded"
+            ],
+            "id": "00xxxx00-x00x-00xx-xx00-znsRmQazXQEf"
+        },
+        "detail": {
+            "action": "run",
+            "statusCode": 200,
+            "errors": [],
+            "body": {
+                "data_info": {
+                    "firehose_stream": "firehose_stream",
+                    "filetype": "json",
+                    "failed_put_count": 0,
+                    "result": 1000
+                }
+            }
+        }
+    },
+    "isBase64Encoded": false
+}

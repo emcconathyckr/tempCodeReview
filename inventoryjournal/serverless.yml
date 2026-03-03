@@ -1,0 +1,569 @@
+# Serveless Framework Config
+service: ${self:custom.project.service}
+frameworkVersion: "3"
+
+# Custom user defined fields and plugin support
+custom:
+  project:
+    # General Project Configs
+    company: CKE
+    team: integrations
+    pipeline: lambda-firehose
+    name: inventoryjournal
+    service: ${self:custom.project.company}-${self:custom.project.team}-${self:custom.project.name}
+    description: Pipeline to extract data from source and load to snowflake
+    pyenv: 3.11
+
+    # Shared Configs
+    crossRoleAccount:
+      id: "${self:custom.project.refSharedConfigs.${self:provider.stage}.crossroleaccount.ID}"
+      name: "${self:custom.project.refSharedConfigs.${self:provider.stage}.crossroleaccount.NAME}"
+      arn: "arn:aws:iam::${self:custom.project.crossRoleAccount.id}:role/${self:custom.project.crossRoleAccount.name}"
+
+
+    # Unique Configs
+    jobApi:
+      apiKey: "{{${self:custom.project.uniqueConfigs}.jobapi.JOB_API_KEY}}"
+  
+    # Snowflake Configs (for Firehose)
+    snowflake: "${self:custom.project.sharedConfigs}.snowflake"
+    snowflakeUnique: "${self:custom.project.uniqueConfigs}.snowflake"
+
+    # Securely fetch secrets via Resolve String from CF pulling from Secrets Manager
+    sharedSecretName: ${self:custom.project.company}/${self:custom.project.team}/pipeline/shared/flatconfig
+    uniqueSecretName: ${self:custom.project.company}/${self:custom.project.team}/pipeline/unique/${self:custom.project.name}/config
+
+    # ssm:/aws/reference/secretsmanager returns the JSON object not a string
+    refSharedConfigs: ${ssm:/aws/reference/secretsmanager/${self:custom.project.company}/${self:custom.project.team}/pipeline/shared/config}
+    refUniqueConfigs: ${ssm:/aws/reference/secretsmanager/${self:custom.project.uniqueSecretName}}
+
+    sharedConfigs: "resolve:secretsmanager:${self:custom.project.sharedSecretName}:SecretString:${self:provider.stage}"
+    uniqueConfigs: "resolve:secretsmanager:${self:custom.project.uniqueSecretName}:SecretString:${self:provider.stage}"
+
+  
+  
+  betterCredentials:
+    enable: true
+
+  # Python specific lambda packaging requirements
+  pythonRequirements:
+    useDownloadCache: false
+    useStaticCache: false
+    slim: true
+    layer: true
+    pipCmdExtraArgs:
+      - "--platform manylinux2014_x86_64"
+      - "--only-binary=:all:"
+
+# Plugins need for certain serverless functions
+plugins:
+  - serverless-better-credentials
+  - serverless-plugin-resource-tagging
+  - serverless-plugin-utils
+  - serverless-python-requirements
+  - serverless-stack-output
+
+# Configure way the lambda function packaged
+package:
+  individually: true
+  excludeDevDependencies: true
+  patterns:
+    - "!*/**"
+    - "!*.json"
+    - "!*.env"
+    - "!*.env.example"
+    - "!*.md"
+    - "!*.in"
+    - "!*.txt"
+    - "!*.sh"
+    - "!*.yml"
+    - "!./src/tests/*/**"
+    - "!Makefile"
+
+# Configure AWS provider settings and lambda environment vars
+provider:
+  name: aws
+  runtime: "python${self:custom.project.pyenv}"
+  stage: ${opt:stage, 'dev'}
+  region: ${opt:region, 'us-east-2'}
+  memorySize: 512
+  timeout: 900 # Lambda Max 15 minute timeout in secs
+  environment:
+    DEPLOY_ENV: ${self:provider.stage}
+    LOGLEVEL: INFO
+    ETL_DYNAMODB_TABLE: "${self:custom.project.service}-pipeline-jobstatus"
+    ETL_FIREHOSE_GL_STREAM: "${self:custom.project.service}-gl-streamloaddata"
+    ETL_FIREHOSE_CP_STREAM: "${self:custom.project.service}-cp-streamloaddata"
+    ETL_FIREHOSE_PO_STREAM: "${self:custom.project.service}-po-streamloaddata"
+    ETL_FIREHOSE_LO_STREAM: "${self:custom.project.service}-lo-streamloaddata"
+    ETL_FIREHOSE_CG_STREAM: "${self:custom.project.service}-cg-streamloaddata"
+    ETL_FIREHOSE_VPP_STREAM: "${self:custom.project.service}-vpp-streamloaddata"
+    PROJECT_NAME: ${self:custom.project.name}
+    # Avoid exposing sensitive secrets, use Secrets Manager name path
+    SECRETNAME_SHARED: ${self:custom.project.company}/${self:custom.project.team}/pipeline/shared/config
+    SECRETNAME_UNIQUE: ${self:custom.project.company}/${self:custom.project.team}/pipeline/unique/${self:custom.project.name}/config
+  iam:
+    role: ${self:custom.project.crossRoleAccount.arn}
+  apiGateway:
+    description: "API triggered by JAMS job to run pipeline and get job status"
+    apiKeys:
+      - name: jobRunnerApiKey${self:custom.project.name}${self:provider.stage}
+        value: ${self:custom.project.jobApi.apiKey}${self:custom.project.name}${self:provider.stage}
+        description: "API Key to authenticate runapi script"
+    usagePlan:
+      quota:
+        limit: 5000
+        offset: 2
+        period: MONTH
+      throttle:
+        burstLimit: 200
+        rateLimit: 100
+  stackTags:
+    ResourceType: "lambda-firehose"
+    Project: ${self:custom.project.name}
+    Owner: "Corporate Applications"
+    ProjectExpiration: "12/31/9999"
+    CostCenter: "Corporate Applications"
+    Environment: "${self:provider.stage}"
+    SupportPartner: "AWS"
+    Function: "Compute"
+    Team: "Integrations"
+    CreatedBy: "mjasty@ckr.com"
+      # Unique Configs
+
+
+
+# Lambda function definitions
+functions:
+  extractData:
+    # Create HTTP endpoint as event source
+    events:
+      - http:
+          method: POST
+          path: jams/run/${self:custom.project.name}
+          private: true
+          cors:
+            origin:
+              - "*"
+            headers:
+              - Content-Type
+              - X-Api-Key
+    name: ${self:custom.project.service}-extractdata
+    handler: src.extract_handler.lambda_handler
+    description: "Extract data from source"
+    layers:
+      - Ref: PythonRequirementsLambdaLayer
+    package:
+      patterns:
+        - ./src/extract_handler.py
+        - ./src/helper.py
+        - ./src/config.py
+        - ./src/secret_config.py
+        - ./src/logger.py
+        - ./src/ct_firehose_retry.py
+        - ./src/ct_api_processing.py
+        - ./src/ct_apiresponse_chunks.py
+        - ./src/__init__.py
+
+# Use Cloudformation to provision additional resources below
+resources:
+  Resources:
+    # Dynamo DB required for Job Status update to API Gateway
+    JobStatusDynamoDbTable:
+      Type: "AWS::DynamoDB::Table"
+      Properties:
+        TableName: "${self:custom.project.service}-pipeline-jobstatus"
+        AttributeDefinitions:
+          - AttributeName: "jobId"
+            AttributeType: "S"
+        KeySchema:
+          - AttributeName: "jobId"
+            KeyType: "HASH"
+        TimeToLiveSpecification:
+          AttributeName: expiresAt
+          Enabled: true
+        ProvisionedThroughput:
+          ReadCapacityUnits: 5
+          WriteCapacityUnits: 5
+        Tags:
+          - Key: ResourceType
+            Value: DynamoDB
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "${self:provider.stage}"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Storage
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+
+    ApiGatewayResourceJamsStatus:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJams
+        PathPart: status
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsStatusProjectname:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJamsStatus
+        PathPart: ${self:custom.project.name}
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsStatusProjectnameJobid:
+      Type: "AWS::ApiGateway::Resource"
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJamsStatusProjectname
+        PathPart: "{jobId}"
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayMethodJamsStatusProjectnameGet:
+      Type: AWS::ApiGateway::Method
+      Properties:
+        HttpMethod: GET
+        RequestParameters:
+          method.request.path.jobId: true
+        AuthorizationType: NONE
+        ApiKeyRequired: true
+        ResourceId:
+          Ref: ApiGatewayResourceJamsStatusProjectnameJobid
+        RestApiId:
+          Ref: ApiGatewayRestApi
+        Integration:
+          Type: AWS
+          Credentials: "${self:custom.project.crossRoleAccount.arn}"
+          IntegrationHttpMethod: POST
+          Uri:
+            Fn::Join:
+              - ""
+              - - "arn:"
+                - Ref: AWS::Partition
+                - ":apigateway:"
+                - Ref: AWS::Region
+                - ":dynamodb:action/Query"
+          PassthroughBehavior: WHEN_NO_TEMPLATES
+          RequestParameters:
+            integration.request.path.jobId: method.request.path.jobId
+          RequestTemplates:
+            application/json:
+              Fn::Sub: |
+                {
+                  "TableName": "${self:custom.project.service}-pipeline-jobstatus",
+                  "KeyConditionExpression": "jobId=:v1",
+                  "ExpressionAttributeValues": {
+                      ":v1": {
+                          "S": "$util.urlDecode($input.params('jobId'))"
+                      }
+                  }
+                }
+          IntegrationResponses:
+            - StatusCode: 200
+              SelectionPattern: 200
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+              ResponseTemplates:
+                application/json: |
+                  #set($inputRoot = $input.path('$'))
+                  {
+                    "job": [
+                      #foreach($field in $inputRoot.Items) {
+                        "jobId": "$field.jobId.S",
+                        "jobStatus": "$field.jobStatus.S",
+                        "projectName": "$field.projectName.S",
+                        "createdAt": "$field.createdAt.N",
+                        "expiresAt": "$field.expiresAt.N"
+                      }#if($foreach.hasNext),#end
+                      #end
+                    ]
+                  }
+            - StatusCode: 400
+              SelectionPattern: 400
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+              ResponseTemplates: {}
+        MethodResponses:
+          - ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseModels: {}
+            StatusCode: 200
+          - ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseModels: {}
+            StatusCode: 400
+
+    # S3 Bucket required for ETL Data Store and Load
+    FirehoseS3Bucket:
+      Type: "AWS::S3::Bucket"
+      Properties:
+        BucketName: cke-integrations-${self:provider.stage}-${self:custom.project.name}-firehose
+        Tags:
+          - Key: ResourceType
+            Value: S3Bucket
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "${self:provider.stage}"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Storage
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+
+    # Firehose required to load data to Snowflake
+    DeliveryStreamGeneralLedger:
+      Type: AWS::KinesisFirehose::DeliveryStream
+      Properties:
+        DeliveryStreamName: "${self:custom.project.service}-gl-streamloaddata"
+        SnowflakeDestinationConfiguration:
+          AccountUrl:  "{{${self:custom.project.snowflake}.SNOWFLAKE_ACCOUNT_URL}}"
+          CloudWatchLoggingOptions:
+            Enabled: true
+            LogGroupName: "/aws/kinesisfirehose/${self:custom.project.service}-gl-streamloaddata"
+            LogStreamName: "SnowflakeStreamloaddata${self:custom.project.name}"
+          ContentColumnName: SOURCE_JSON
+          Database: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_DATABASE}}"
+          DataLoadingOption: VARIANT_CONTENT_AND_METADATA_MAPPING
+          KeyPassphrase: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_PHRASE}}"
+          MetaDataColumnName: METADATA_JSON
+          PrivateKey: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_KEY}}"
+          RetryOptions:
+            DurationInSeconds: 3
+          RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          S3BackupMode: FailedDataOnly
+          S3Configuration:
+            BucketARN: !GetAtt FirehoseS3Bucket.Arn
+            BufferingHints:
+              SizeInMBs: 1
+              IntervalInSeconds: 60
+            CompressionFormat: "GZIP"
+            EncryptionConfiguration:
+              NoEncryptionConfig: "NoEncryption"
+            Prefix: "logs/${self:custom.project.name}/"
+            RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          Schema: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_SCHEMA}}"
+          SnowflakeRoleConfiguration:
+            Enabled: "true"
+            SnowflakeRole: "{{${self:custom.project.snowflake}.SNOWFLAKE_ROLE}}"
+          Table: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_GL_TABLE}}"
+          User: "{{${self:custom.project.snowflake}.SNOWFLAKE_USERNAME}}"
+
+    # Firehose required to load data to Snowflake
+    DeliveryStreamCompanyProducts:
+      Type: AWS::KinesisFirehose::DeliveryStream
+      Properties:
+        DeliveryStreamName: "${self:custom.project.service}-cp-streamloaddata"
+        SnowflakeDestinationConfiguration:
+          AccountUrl:  "{{${self:custom.project.snowflake}.SNOWFLAKE_ACCOUNT_URL}}"
+          CloudWatchLoggingOptions:
+            Enabled: true
+            LogGroupName: "/aws/kinesisfirehose/${self:custom.project.service}-cp-streamloaddata"
+            LogStreamName: "SnowflakeStreamloaddata${self:custom.project.name}"
+          ContentColumnName: SOURCE_JSON
+          Database: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_DATABASE}}"
+          DataLoadingOption: VARIANT_CONTENT_AND_METADATA_MAPPING
+          KeyPassphrase: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_PHRASE}}"
+          MetaDataColumnName: METADATA_JSON
+          PrivateKey: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_KEY}}"
+          RetryOptions:
+            DurationInSeconds: 3
+          RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          S3BackupMode: FailedDataOnly
+          S3Configuration:
+            BucketARN: !GetAtt FirehoseS3Bucket.Arn
+            BufferingHints:
+              SizeInMBs: 1
+              IntervalInSeconds: 60
+            CompressionFormat: "GZIP"
+            EncryptionConfiguration:
+              NoEncryptionConfig: "NoEncryption"
+            Prefix: "logs/${self:custom.project.name}/"
+            RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          Schema: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_SCHEMA}}"
+          SnowflakeRoleConfiguration:
+            Enabled: "true"
+            SnowflakeRole: "{{${self:custom.project.snowflake}.SNOWFLAKE_ROLE}}"
+          Table: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_CP_TABLE}}"
+          User: "{{${self:custom.project.snowflake}.SNOWFLAKE_USERNAME}}"
+          
+    # Firehose required to load data to Snowflake
+    DeliveryStreamPurchaseOrders:
+      Type: AWS::KinesisFirehose::DeliveryStream
+      Properties:
+        DeliveryStreamName: "${self:custom.project.service}-po-streamloaddata"
+        SnowflakeDestinationConfiguration:
+          AccountUrl:  "{{${self:custom.project.snowflake}.SNOWFLAKE_ACCOUNT_URL}}"
+          CloudWatchLoggingOptions:
+            Enabled: true
+            LogGroupName: "/aws/kinesisfirehose/${self:custom.project.service}-po-streamloaddata"
+            LogStreamName: "SnowflakeStreamloaddata${self:custom.project.name}"
+          ContentColumnName: SOURCE_JSON
+          Database: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_DATABASE}}"
+          DataLoadingOption: VARIANT_CONTENT_AND_METADATA_MAPPING
+          KeyPassphrase: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_PHRASE}}"
+          MetaDataColumnName: METADATA_JSON
+          PrivateKey: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_KEY}}"
+          RetryOptions:
+            DurationInSeconds: 3
+          RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          S3BackupMode: FailedDataOnly
+          S3Configuration:
+            BucketARN: !GetAtt FirehoseS3Bucket.Arn
+            BufferingHints:
+              SizeInMBs: 1
+              IntervalInSeconds: 60
+            CompressionFormat: "GZIP"
+            EncryptionConfiguration:
+              NoEncryptionConfig: "NoEncryption"
+            Prefix: "logs/${self:custom.project.name}/"
+            RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          Schema: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_SCHEMA}}"
+          SnowflakeRoleConfiguration:
+            Enabled: "true"
+            SnowflakeRole: "{{${self:custom.project.snowflake}.SNOWFLAKE_ROLE}}"
+          Table: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_PO_TABLE}}"
+          User: "{{${self:custom.project.snowflake}.SNOWFLAKE_USERNAME}}"
+          
+          
+    # Firehose required to load data to Snowflake
+    DeliveryStreamLocation:
+      Type: AWS::KinesisFirehose::DeliveryStream
+      Properties:
+        DeliveryStreamName: "${self:custom.project.service}-lo-streamloaddata"
+        SnowflakeDestinationConfiguration:
+          AccountUrl:  "{{${self:custom.project.snowflake}.SNOWFLAKE_ACCOUNT_URL}}"
+          CloudWatchLoggingOptions:
+            Enabled: true
+            LogGroupName: "/aws/kinesisfirehose/${self:custom.project.service}-lo-streamloaddata"
+            LogStreamName: "SnowflakeStreamloaddata${self:custom.project.name}"
+          ContentColumnName: SOURCE_JSON
+          Database: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_DATABASE}}"
+          DataLoadingOption: VARIANT_CONTENT_AND_METADATA_MAPPING
+          KeyPassphrase: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_PHRASE}}"
+          MetaDataColumnName: METADATA_JSON
+          PrivateKey: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_KEY}}"
+          RetryOptions:
+            DurationInSeconds: 3
+          RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          S3BackupMode: FailedDataOnly
+          S3Configuration:
+            BucketARN: !GetAtt FirehoseS3Bucket.Arn
+            BufferingHints:
+              SizeInMBs: 1
+              IntervalInSeconds: 60
+            CompressionFormat: "GZIP"
+            EncryptionConfiguration:
+              NoEncryptionConfig: "NoEncryption"
+            Prefix: "logs/${self:custom.project.name}/"
+            RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          Schema: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_SCHEMA}}"
+          SnowflakeRoleConfiguration:
+            Enabled: "true"
+            SnowflakeRole: "{{${self:custom.project.snowflake}.SNOWFLAKE_ROLE}}"
+          Table: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_LO_TABLE}}"
+          User: "{{${self:custom.project.snowflake}.SNOWFLAKE_USERNAME}}"
+          
+          
+    # Firehose required to load data to Snowflake
+    DeliveryStreamCategories:
+      Type: AWS::KinesisFirehose::DeliveryStream
+      Properties:
+        DeliveryStreamName: "${self:custom.project.service}-cg-streamloaddata"
+        SnowflakeDestinationConfiguration:
+          AccountUrl:  "{{${self:custom.project.snowflake}.SNOWFLAKE_ACCOUNT_URL}}"
+          CloudWatchLoggingOptions:
+            Enabled: true
+            LogGroupName: "/aws/kinesisfirehose/${self:custom.project.service}-cg-streamloaddata"
+            LogStreamName: "SnowflakeStreamloaddata${self:custom.project.name}"
+          ContentColumnName: SOURCE_JSON
+          Database: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_DATABASE}}"
+          DataLoadingOption: VARIANT_CONTENT_AND_METADATA_MAPPING
+          KeyPassphrase: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_PHRASE}}"
+          MetaDataColumnName: METADATA_JSON
+          PrivateKey: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_KEY}}"
+          RetryOptions:
+            DurationInSeconds: 3
+          RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          S3BackupMode: FailedDataOnly
+          S3Configuration:
+            BucketARN: !GetAtt FirehoseS3Bucket.Arn
+            BufferingHints:
+              SizeInMBs: 1
+              IntervalInSeconds: 60
+            CompressionFormat: "GZIP"
+            EncryptionConfiguration:
+              NoEncryptionConfig: "NoEncryption"
+            Prefix: "logs/${self:custom.project.name}/"
+            RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          Schema: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_SCHEMA}}"
+          SnowflakeRoleConfiguration:
+            Enabled: "true"
+            SnowflakeRole: "{{${self:custom.project.snowflake}.SNOWFLAKE_ROLE}}"
+          Table: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_CG_TABLE}}"
+          User: "{{${self:custom.project.snowflake}.SNOWFLAKE_USERNAME}}"
+
+
+    # Firehose required to load data to Snowflake
+    DeliveryStreamVendorProductPricing:
+      Type: AWS::KinesisFirehose::DeliveryStream
+      Properties:
+        DeliveryStreamName: "${self:custom.project.service}-vpp-streamloaddata"
+        SnowflakeDestinationConfiguration:
+          AccountUrl:  "{{${self:custom.project.snowflake}.SNOWFLAKE_ACCOUNT_URL}}"
+          CloudWatchLoggingOptions:
+            Enabled: true
+            LogGroupName: "/aws/kinesisfirehose/${self:custom.project.service}-vpp-streamloaddata"
+            LogStreamName: "SnowflakeStreamloaddata${self:custom.project.name}"
+          ContentColumnName: SOURCE_JSON
+          Database: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_DATABASE}}"
+          DataLoadingOption: VARIANT_CONTENT_AND_METADATA_MAPPING
+          KeyPassphrase: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_PHRASE}}"
+          MetaDataColumnName: METADATA_JSON
+          PrivateKey: "{{${self:custom.project.snowflake}.SNOWFLAKE_PRIVATE_KEY}}"
+          RetryOptions:
+            DurationInSeconds: 3
+          RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          S3BackupMode: FailedDataOnly
+          S3Configuration:
+            BucketARN: !GetAtt FirehoseS3Bucket.Arn
+            BufferingHints:
+              SizeInMBs: 1
+              IntervalInSeconds: 60
+            CompressionFormat: "GZIP"
+            EncryptionConfiguration:
+              NoEncryptionConfig: "NoEncryption"
+            Prefix: "logs/${self:custom.project.name}/"
+            RoleARN: ${self:custom.project.crossRoleAccount.arn}
+          Schema: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_SCHEMA}}"
+          SnowflakeRoleConfiguration:
+            Enabled: "true"
+            SnowflakeRole: "{{${self:custom.project.snowflake}.SNOWFLAKE_ROLE}}"
+          Table: "{{${self:custom.project.snowflakeUnique}.SNOWFLAKE_VPP_TABLE}}"
+          User: "{{${self:custom.project.snowflake}.SNOWFLAKE_USERNAME}}"    
+    # FIXME: Rest of the Cloudformation goes here
+    

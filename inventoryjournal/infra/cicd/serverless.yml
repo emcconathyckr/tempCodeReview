@@ -1,0 +1,490 @@
+# Serveless Framework Config
+service: ${self:custom.project.service}-infra-cicd
+frameworkVersion: "3"
+
+# Custom user defined fields and plugin support
+custom:
+  project:
+    # General Project Configs
+    company: CKE
+    team: integrations
+    pipeline: lambda-firehose
+    name: inventoryjournal
+    service: ${self:custom.project.company}-${self:custom.project.team}-${self:custom.project.name}
+    path: ${self:custom.project.name}
+    description: Pipeline to extract data from source and load to snowflake
+    pyenv: 3.11
+    nodejs: 20
+    awsimage: "5.0"
+
+    # Shared Configs
+    crossRoleAccount:
+      cicd:
+        devarn: "arn:aws:iam::${self:custom.project.cicdCreds.DEV_ID}:role/${self:custom.project.sharedConfigs.${self:provider.stage}.crossroleaccount.NAME}"
+        testarn: "arn:aws:iam::${self:custom.project.cicdCreds.TEST_ID}:role/${self:custom.project.sharedConfigs.${self:provider.stage}.crossroleaccount.NAME}"
+        prodarn: "arn:aws:iam::${self:custom.project.cicdCreds.PROD_ID}:role/${self:custom.project.sharedConfigs.${self:provider.stage}.crossroleaccount.NAME}"
+    github:
+      owner: CKERestaurants
+      repo: AWS-INVENTORY-JOURNAL
+      branch:
+        dev: DEV
+        test: TEST
+        prod: main
+
+    # CICD Configs
+    cicdCreds: ${self:custom.project.sharedConfigs.${self:provider.stage}.cicd}
+
+    # Securely fetch secrets via AWS Secrets Manager
+    sharedConfigs: ${ssm:/aws/reference/secretsmanager/${self:custom.project.company}/${self:custom.project.team}/pipeline/shared/config}
+
+
+# Plugins need for certain serverless functions
+plugins:
+  - serverless-better-credentials
+  - serverless-plugin-resource-tagging
+  - serverless-plugin-utils
+  - serverless-stack-output
+
+# Configure AWS provider settings
+provider:
+  name: aws
+  stage: ${opt:stage}
+  region: ${opt:region, 'us-east-2'}
+  iam:
+    role: ${self:custom.project.crossRoleAccount.cicd.devarn}
+  stackTags:
+    ResourceType: "codepipeline"
+    Project: ${self:custom.project.name}
+    Owner: "Corporate Applications"
+    ProjectExpiration: "12/31/9999"
+    CostCenter: "Corporate Applications"
+    Environment: "${self:provider.stage}"
+    SupportPartner: "AWS"
+    Function: "CICD"
+    Team: "Integrations"
+    CreatedBy: "mjasty@ckr.com"
+
+# Use Cloudformation to provision additional resources below
+resources:
+  # Cloudformation resources to create and use
+  Resources:
+    ## S3 Bucket Resources
+    # S3 Bucket required for Pipeline ArtifactStore
+    ArtifactsS3Bucket:
+      Type: "AWS::S3::Bucket"
+      Properties:
+        BucketName: ${lower(${self:custom.project.service}-cicd)}
+        Tags:
+          - Key: ResourceType
+            Value: S3Bucket
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "${self:provider.stage}"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Storage
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+
+    ## CICD Pipeline
+    # CodeDeploy and CodePipeline for dev
+    DeployBuildDev:
+      Type: "AWS::CodeBuild::Project"
+      Properties:
+        Name: "${self:custom.project.service}-BDEV"
+        Tags:
+          - Key: ResourceType
+            Value: CodeBuild
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "dev"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Deployment
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+        Description: Deploy this pipeline to dev.
+        ServiceRole: ${self:custom.project.crossRoleAccount.cicd.devarn}
+        Source:
+          Type: CODEPIPELINE
+          BuildSpec: "${self:custom.project.path}/buildspec.yml"
+        Environment:
+          ComputeType: "BUILD_GENERAL1_SMALL"
+          Type: "LINUX_CONTAINER"
+          EnvironmentVariables:
+            - Name: DEPLOY_ENV
+              Type: PLAINTEXT
+              Value: dev
+            - Name: DEPLOY_REGION
+              Type: PLAINTEXT
+              Value: ${self:provider.region}
+            - Name: PROJECT_NAME
+              Type: PLAINTEXT
+              Value: ${self:custom.project.name}
+            - Name: PROJECT_PATH
+              Type: PLAINTEXT
+              Value: ${self:custom.project.path}
+            - Name: PROJECT_PYENV
+              Type: PLAINTEXT
+              Value: ${self:custom.project.pyenv}
+            - Name: PROJECT_NODEJS
+              Type: PLAINTEXT
+              Value: ${self:custom.project.nodejs}
+            - Name: ROLE_ARN
+              Type: PLAINTEXT
+              Value: ${self:custom.project.crossRoleAccount.cicd.devarn}
+          Image: aws/codebuild/amazonlinux2-x86_64-standard:${self:custom.project.awsimage}
+        Artifacts:
+          Type: CODEPIPELINE
+
+    PipelineDev:
+      Type: "AWS::CodePipeline::Pipeline"
+      Properties:
+        Name: "${self:custom.project.service}-PDEV"
+        Tags:
+          - Key: ResourceType
+            Value: CodePipeline
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "dev"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Deployment
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+        ArtifactStore:
+          Location: !Ref ArtifactsS3Bucket
+          Type: S3
+        RestartExecutionOnUpdate: true
+        RoleArn: ${self:custom.project.crossRoleAccount.cicd.devarn}
+        Stages:
+          # First stage: Get source from GitHub
+          - Name: Source
+            Actions:
+              - Name: SourceAction
+                RunOrder: 1
+                ActionTypeId:
+                  Category: Source
+                  Owner: ThirdParty
+                  Provider: GitHub
+                  Version: 1
+                Configuration:
+                  Owner: ${self:custom.project.github.owner}
+                  Repo: ${self:custom.project.github.repo}
+                  Branch: ${self:custom.project.github.branch.dev}
+                  PollForSourceChanges: true
+                  OAuthToken: "{{resolve:secretsmanager:CKE/integrations/pipeline/shared/flatconfig:SecretString:dev.github.GITHUB_OAUTH_TOKEN}}"
+                OutputArtifacts:
+                  - Name: ghsource
+
+          # Second stage:  Build and deploy using Serverless Framework
+          - Name: DeployBuildDev
+            Actions:
+              - Name: Deploy-BuildDev
+                RunOrder: 1
+                InputArtifacts:
+                  - Name: ghsource
+                ActionTypeId:
+                  Category: Build
+                  Owner: AWS
+                  Provider: CodeBuild
+                  Version: 1
+                Configuration:
+                  ProjectName: !Ref DeployBuildDev
+
+    # CodeDeploy and CodePipeline for test
+    DeployBuildTest:
+      Type: "AWS::CodeBuild::Project"
+      Properties:
+        Name: "${self:custom.project.service}-BTEST"
+        Tags:
+          - Key: ResourceType
+            Value: CodeBuild
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "test"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Deployment
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+        Description: Deploy this pipeline to test.
+        ServiceRole: ${self:custom.project.crossRoleAccount.cicd.devarn}
+        Source:
+          Type: CODEPIPELINE
+          BuildSpec: "${self:custom.project.path}/buildspec.yml"
+        Environment:
+          ComputeType: "BUILD_GENERAL1_SMALL"
+          Type: "LINUX_CONTAINER"
+          EnvironmentVariables:
+            - Name: DEPLOY_ENV
+              Type: PLAINTEXT
+              Value: test
+            - Name: DEPLOY_REGION
+              Type: PLAINTEXT
+              Value: ${self:provider.region}
+            - Name: PROJECT_NAME
+              Type: PLAINTEXT
+              Value: ${self:custom.project.name}
+            - Name: PROJECT_PATH
+              Type: PLAINTEXT
+              Value: ${self:custom.project.path}
+            - Name: PROJECT_PYENV
+              Type: PLAINTEXT
+              Value: ${self:custom.project.pyenv}
+            - Name: PROJECT_NODEJS
+              Type: PLAINTEXT
+              Value: ${self:custom.project.nodejs}
+            - Name: ROLE_ARN
+              Type: PLAINTEXT
+              Value: ${self:custom.project.crossRoleAccount.cicd.testarn}
+          Image: aws/codebuild/amazonlinux2-x86_64-standard:${self:custom.project.awsimage}
+        Artifacts:
+          Type: CODEPIPELINE
+
+    PipelineTest:
+      Type: "AWS::CodePipeline::Pipeline"
+      Properties:
+        Name: "${self:custom.project.service}-PTEST"
+        Tags:
+          - Key: ResourceType
+            Value: CodePipeline
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "test"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Deployment
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+        ArtifactStore:
+          Location: !Ref ArtifactsS3Bucket
+          Type: S3
+        RestartExecutionOnUpdate: true
+        RoleArn: ${self:custom.project.crossRoleAccount.cicd.devarn}
+        Stages:
+          # First stage: Get source from GitHub
+          - Name: Source
+            Actions:
+              - Name: SourceAction
+                RunOrder: 1
+                ActionTypeId:
+                  Category: Source
+                  Owner: ThirdParty
+                  Provider: GitHub
+                  Version: 1
+                Configuration:
+                  Owner: ${self:custom.project.github.owner}
+                  Repo: ${self:custom.project.github.repo}
+                  Branch: ${self:custom.project.github.branch.test}
+                  PollForSourceChanges: true
+                  OAuthToken: "{{resolve:secretsmanager:CKE/integrations/pipeline/shared/flatconfig:SecretString:dev.github.GITHUB_OAUTH_TOKEN}}"
+                OutputArtifacts:
+                  - Name: ghsource
+
+          # Second stage:  Build and deploy using Serverless Framework
+          - Name: DeployBuildTest
+            Actions:
+              - Name: Deploy-BuildTest
+                RunOrder: 1
+                InputArtifacts:
+                  - Name: ghsource
+                ActionTypeId:
+                  Category: Build
+                  Owner: AWS
+                  Provider: CodeBuild
+                  Version: 1
+                Configuration:
+                  ProjectName: !Ref DeployBuildTest
+
+    # CodeDeploy and CodePipeline for prod
+    DeployBuildProd:
+      Type: "AWS::CodeBuild::Project"
+      Properties:
+        Name: "${self:custom.project.service}-BPROD"
+        Tags:
+          - Key: ResourceType
+            Value: CodeBuild
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "prod"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Deployment
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+        Description: Deploy this pipeline to prod.
+        ServiceRole: ${self:custom.project.crossRoleAccount.cicd.devarn}
+        Source:
+          Type: CODEPIPELINE
+          BuildSpec: "${self:custom.project.path}/buildspec.yml"
+        Environment:
+          ComputeType: "BUILD_GENERAL1_SMALL"
+          Type: "LINUX_CONTAINER"
+          EnvironmentVariables:
+            - Name: DEPLOY_ENV
+              Type: PLAINTEXT
+              Value: prod
+            - Name: DEPLOY_REGION
+              Type: PLAINTEXT
+              Value: ${self:provider.region}
+            - Name: PROJECT_NAME
+              Type: PLAINTEXT
+              Value: ${self:custom.project.name}
+            - Name: PROJECT_PATH
+              Type: PLAINTEXT
+              Value: ${self:custom.project.path}
+            - Name: PROJECT_PYENV
+              Type: PLAINTEXT
+              Value: ${self:custom.project.pyenv}
+            - Name: PROJECT_NODEJS
+              Type: PLAINTEXT
+              Value: ${self:custom.project.nodejs}
+            - Name: ROLE_ARN
+              Type: PLAINTEXT
+              Value: ${self:custom.project.crossRoleAccount.cicd.prodarn}
+          Image: aws/codebuild/amazonlinux2-x86_64-standard:${self:custom.project.awsimage}
+        Artifacts:
+          Type: CODEPIPELINE
+
+    PipelineProd:
+      Type: "AWS::CodePipeline::Pipeline"
+      Properties:
+        Name: "${self:custom.project.service}-PPROD"
+        Tags:
+          - Key: ResourceType
+            Value: CodePipeline
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "prod"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Deployment
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "mjasty@ckr.com"
+        ArtifactStore:
+          Location: !Ref ArtifactsS3Bucket
+          Type: S3
+        RestartExecutionOnUpdate: true
+        RoleArn: ${self:custom.project.crossRoleAccount.cicd.devarn}
+        Stages:
+          # First stage: Get source from GitHub
+          - Name: Source
+            Actions:
+              - Name: SourceAction
+                RunOrder: 1
+                ActionTypeId:
+                  Category: Source
+                  Owner: ThirdParty
+                  Provider: GitHub
+                  Version: 1
+                Configuration:
+                  Owner: ${self:custom.project.github.owner}
+                  Repo: ${self:custom.project.github.repo}
+                  Branch: ${self:custom.project.github.branch.prod}
+                  PollForSourceChanges: true
+                  OAuthToken: "{{resolve:secretsmanager:CKE/integrations/pipeline/shared/flatconfig:SecretString:dev.github.GITHUB_OAUTH_TOKEN}}"
+                OutputArtifacts:
+                  - Name: ghsource
+
+          # Second stage:  Build and deploy using Serverless Framework
+          - Name: DeployBuildProd
+            Actions:
+              - Name: Deploy-BuildProd
+                RunOrder: 1
+                InputArtifacts:
+                  - Name: ghsource
+                ActionTypeId:
+                  Category: Build
+                  Owner: AWS
+                  Provider: CodeBuild
+                  Version: 1
+                Configuration:
+                  ProjectName: !Ref DeployBuildProd
+
+  # Output the ARNs of the created services
+  Outputs:
+    ArtifactsS3Bucket:
+      Value: !Ref ArtifactsS3Bucket
+    DeployBuildDev:
+      Value: !Ref DeployBuildDev
+    PipelineDev:
+      Value: !Ref PipelineDev
+    DeployBuildTest:
+      Value: !Ref DeployBuildTest
+    PipelineTest:
+      Value: !Ref PipelineTest
+    DeployBuildProd:
+      Value: !Ref DeployBuildProd
+    PipelineProd:
+      Value: !Ref PipelineProd

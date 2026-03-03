@@ -1,0 +1,7 @@
+aiohttp
+boto3
+python-decouple
+requests
+xmltodict
+zstandard
+httpx
