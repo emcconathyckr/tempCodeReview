@@ -1,0 +1,3 @@
+# Exploratory
+
+For notebooks that you want to share with the rest of the team and potentially with clients. Should have text explaining results and figures with key insights. Think of it as a distilled down versions of your personal notebooks that summarize key findings for others (or your future self) to reference. Can still have tentative analysis, and doesn't necessarily have to be concise (for example, maybe you want multiple plots showing slightly different cuts of the data, which might be a little superfluous but provide good insight for understanding). Think of it as useful information for other technical people who have a close understanding of the data and the problem

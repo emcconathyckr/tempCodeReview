@@ -1,0 +1,12 @@
+"Transaction Based Clusters":
+    features:
+        - AVG_DAYS_BETWEEN_PURCHASE    
+        - TOTAL_TRANSACTIONS
+        - AVG_SALES_PER_TRANSACTION
+        - TOTAL_SALES
+        - DAYS_SINCE_LAST_PURCHASE
+        - OFFER_ACCEPT_COUNT
+        - OFFER_ACCEPT_RATIO
+        - AVG_ORDER_ITEMS
+    transaction_filter: 25
+    num_clusters: 3
