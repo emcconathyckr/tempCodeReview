@@ -1,0 +1,647 @@
+# Serveless Framework Config
+service: ${self:custom.project.service}
+frameworkVersion: "3"
+
+# Custom user defined fields and plugin support
+custom:
+  project:
+    # General Project Configs
+    company: CKE
+    team: integrations
+    pipeline: {{ cookiecutter.__project_pipeline }}
+    name: {{ cookiecutter.__project_slug }}
+    service: ${self:custom.project.company}-${self:custom.project.team}-${self:custom.project.name}
+    description: {{ cookiecutter.project_description }}
+    pyenv: {{ cookiecutter.project_python_version }}
+
+    # Construct the name of the secrets using the above variables
+    sharedSecretName: ${self:custom.project.company}/${self:custom.project.team}/pipeline/shared/config
+    uniqueSecretName: ${self:custom.project.company}/${self:custom.project.team}/pipeline/unique/${self:custom.project.name}/config
+    
+    sharedConfigs: ${ssm:/aws/reference/secretsmanager/${self:custom.project.company}/${self:custom.project.team}/pipeline/shared/config}
+    crossRoleAccount:
+      id: ${self:custom.project.sharedConfigs.${self:provider.stage}.crossroleaccount.ID}
+      name: ${self:custom.project.sharedConfigs.${self:provider.stage}.crossroleaccount.NAME}
+      arn: "arn:aws:iam::${self:custom.project.crossRoleAccount.id}:role/${self:custom.project.crossRoleAccount.name}"
+  
+    sharedSecretPrefix: "resolve:secretsmanager:CKE/integrations/pipeline/shared/flatconfig:SecretString:${self:provider.stage}"
+    uniqueSecretPrefix: "resolve:secretsmanager:${self:custom.project.uniqueSecretName}:SecretString:${self:provider.stage}"
+
+    fargate:
+      container_name: "${self:custom.project.uniqueSecretPrefix}.fargate.CONTAINER_NAME"
+      task_definition: "${self:custom.project.uniqueSecretPrefix}.vpc.TASK_DEFINITION"
+    vpc:
+      cluster: "${self:custom.project.uniqueSecretPrefix}.vpc.CLUSTER"
+      subnet_group1: "${self:custom.project.uniqueSecretPrefix}.vpc.subnets.SUBNET1"
+      security_group1: "${self:custom.project.uniqueSecretPrefix}.vpc.security_groups.CLUSTER"
+    # Update here for the fargate container environment variables
+    container_env_vars:
+      auth_key: "${self:custom.project.uniqueSecretPrefix}.{path_to_secret}"
+      api_host: "${self:custom.project.uniqueSecretPrefix}.{path_to_secret}"
+
+  betterCredentials:
+    enable: true
+
+  # Python specific lambda packaging requirements
+  pythonRequirements:
+    useDownloadCache: false
+    useStaticCache: false
+    slim: true
+    layer: true
+    pipCmdExtraArgs:
+      - "--platform manylinux2014_x86_64"
+      - "--only-binary=:all:"
+
+# Plugins need for certain serverless functions
+plugins:
+  - serverless-better-credentials
+  - serverless-plugin-resource-tagging
+  - serverless-plugin-utils
+  - serverless-python-requirements
+  - serverless-stack-output
+  - serverless-step-functions
+
+# Configure way the lambda function packaged
+package:
+  individually: true
+  excludeDevDependencies: true
+  patterns:
+    - "!*/**"
+    - "!*.json"
+    - "!*.env"
+    - "!*.env.example"
+    - "!*.md"
+    - "!*.in"
+    - "!*.txt"
+    - "!*.sh"
+    - "!*.yml"
+    - "!./src/tests/*/**"
+    - "!Makefile"
+
+# Configure AWS provider settings and lambda environment vars
+provider:
+  name: aws
+  runtime: "python${self:custom.project.pyenv}"
+  stage: ${opt:stage, 'dev'}
+  region: ${opt:region, 'us-east-2'}
+  memorySize: 512
+  timeout: 900 # Lambda Max 15 minute timeout in secs
+  environment:
+    DEPLOY_ENV: ${self:provider.stage}
+    LOGLEVEL: INFO
+    ETL_DYNAMODB_TABLE: "${self:custom.project.service}-pipeline-jobstatus"
+    PROJECT_NAME: ${self:custom.project.name}
+    # Avoid exposing sensitive secrets, use Secrets Manager name path
+    SECRETNAME_SHARED: ${self:custom.project.sharedSecretName}
+    SECRETNAME_UNIQUE: ${self:custom.project.uniqueSecretName}
+  iam:
+    role: ${self:custom.project.crossRoleAccount.arn}
+  stackTags:
+    ResourceType: "{{ cookiecutter.__project_pipeline }}"
+    Project: ${self:custom.project.name}
+    Owner: "Corporate Applications"
+    ProjectExpiration: "12/31/9999"
+    CostCenter: "Corporate Applications"
+    Environment: "${self:provider.stage}"
+    SupportPartner: "AWS"
+    Function: "Compute"
+    Team: "Integrations"
+    CreatedBy: "{{ cookiecutter.project_author }}"
+
+# Lambda function definitions
+functions:
+# this generates offsets and limits for your snowflake table it reads from
+  generateOffsets:
+    name: ${self:custom.project.service}-gen_offsets
+    handler: src.lambdas.generate_offsets_handler.lambda_handler
+    description: "Create ranges for fargate tasks to query"
+    layers:
+      - Ref: PythonRequirementsLambdaLayer
+    package:
+      patterns:
+        - ./src/lambdas/generate_offsets.py
+        - ./src/load_handler.py
+        - ./src/helper.py
+        - ./src/config.py
+        - ./src/secret_config.py
+        - ./src/logger.py
+        - ./src/__init__.py
+# Use Cloudformation to provision additional resources below
+resources:
+  Resources:
+  # step function to generate offsets and limits, then create fargate tasks based on the query plan generated from the 'GenerateOffsets' step
+  # After the Fargate tasks are done running, it will mark any that have failed, then log everything in S3
+    StepFuncStateMachine:
+      Type: AWS::StepFunctions::StateMachine
+      Properties:
+        StateMachineName: "${self:custom.project.service}-stepfunc"
+        StateMachineType: STANDARD
+        RoleArn: !GetAtt StepFuncExecutionRole.Arn
+        # state machine definition
+        Definition:
+          Comment: Batch processing pipeline
+          StartAt: GenerateOffsets
+          States:
+            # Step 1- Creates the offset and limits and jobID. This will be outputted as 'queryPlan'
+            GenerateOffsets:
+              Type: Task
+              Resource: !GetAtt GenerateOffsetsLambdaFunction.Arn
+              ResultPath: $.queryPlan
+              Next: ProcessAllOffsets
+            # Step 2 - Create fargate tasks based on the query plan - NOTE: maxConcurrency is set to 10 (which is highest it can go) so only 10 containers can be runnning concurrently
+            ProcessAllOffsets:
+              # map means it will loop through data (the queryPlans)
+              Type: Map
+              Next: Finished
+              ItemsPath: $.queryPlan
+              MaxConcurrency: 10
+              ItemProcessor:
+                ProcessorConfig:
+                  Mode: INLINE
+                StartAt: RunFargateTask
+                States:
+                  RunFargateTask:
+                    Type: Task
+                    Resource: arn:aws:states:::ecs:runTask.sync
+                    Next: MarkAsFailed
+                    # parameters for the fargate container and task defnitions
+                    Parameters:
+                      LaunchType: FARGATE
+                      Cluster: ${self:custom.project.vpc.cluster}
+                      TaskDefinition: ${self:custom.project.fargate.task_definition}
+                      NetworkConfiguration:
+                        AwsvpcConfiguration:
+                          Subnets:
+                            - ${self:custom.project.vpc.subnet_group1}
+                          SecurityGroups:
+                            - ${self:custom.project.vpc.security_group1}
+                          AssignPublicIp: ENABLED
+                      # sets environment variables - it grabs the 
+                      Overrides:
+                        ContainerOverrides:
+                          - Name: ${self:custom.project.fargate.container_name}
+                            Environment:
+                              - Name: OFFSET
+                                Value.$: "$.offset"
+                              - Name: LIMIT
+                                Value.$: "$.limit"
+                              - Name: JOBID
+                                Value.$: "$.jobId"
+                              - Name: AUTHORIZATION
+                                Value: ${self:custom.project.punchh.auth_key}
+                              - Name: PUNCHH_API_HOST
+                                Value: ${self:custom.project.punchh.api_host}
+                              - Name: SNOWFLAKE_USERNAME
+                                Value: ${self:custom.project.snowflake.username}
+                              - Name: SNOWFLAKE_PASSWORD
+                                Value: ${self:custom.project.snowflake.password}
+                              - Name: SNOWFLAKE_ACCOUNT
+                                Value: ${self:custom.project.snowflake.account}
+                              - Name: SNOWFLAKE_ROLE
+                                Value: ${self:custom.project.snowflake.role}
+                              - Name: SNOWFLAKE_WAREHOUSE
+                                Value: ${self:custom.project.snowflake.warehouse}
+                              - Name: SNOWFLAKE_DATABASE
+                                Value: ${self:custom.project.snowflakeUnique.database}
+                              - Name: SNOWFLAKE_SCHEMA
+                                Value: ${self:custom.project.snowflakeUnique.schema}
+                              - Name: SNOWFLAKE_TABLE
+                                Value: ${self:custom.project.snowflakeUnique.table}
+                              # Add any environment variables needed for your container here
+                              ## FIXME
+                    # catch any errors
+                    Catch:
+                      - ErrorEquals:
+                          - States.ALL
+                        ResultPath: $.error
+                        Next: MarkAsFailed
+                  # mark the containers that failed
+                  MarkAsFailed:
+                    Type: Pass
+                    ResultPath: $.status
+                    Parameters:
+                      status: FAILED
+                      containerName: ${self:custom.project.fargate.container_name}
+                    End: true
+            # log everything to s3 bucket
+            Finished:
+              Type: Pass
+              Result:
+                status: SUCCESS
+                message: "Execution completed"
+              End: true
+        Tags:
+          - Key: ResourceType
+            Value: stepFunction
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "${self:provider.stage}"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Compute
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "nlaughlin@ckr.com"
+
+    # Execution Role for the SF which will allow it to trigger lambdas, run Fargate Containers and create events for logging
+    StepFuncExecutionRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: stepfunc-execution-role
+        AssumeRolePolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: states.amazonaws.com
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: StepFunctionExecutionPolicy
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - lambda:InvokeFunction
+                  Resource: 
+                    - !GetAtt GenerateOffsetsLambdaFunction.Arn
+                - Effect: Allow
+                  Action:
+                    - ecs:RunTask
+                    - ecs:StopTask
+                    - ecs:DescribeTasks
+                  Resource: "*"
+                - Effect: Allow
+                  Action:
+                    - iam:PassRole
+                  Resource: "*"
+                  Condition:
+                    StringEqualsIfExists:
+                      iam:PassedToService: ecs-tasks.amazonaws.com
+                - Effect: Allow
+                  Action:
+                    - logs:CreateLogDelivery
+                    - logs:GetLogDelivery
+                    - logs:UpdateLogDelivery
+                    - logs:DeleteLogDelivery
+                    - logs:ListLogDeliveries
+                    - logs:PutLogEvents
+                    - logs:CreateLogStream
+                    - logs:PutResourcePolicy
+                    - logs:CreateLogGroup
+                  Resource: !GetAtt StepFuncLogGroup.Arn
+                - Effect: Allow
+                  Action:
+                    - events:PutRule
+                    - events:DeleteRule
+                    - events:DescribeRule
+                    - events:PutTargets
+                    - events:RemoveTargets
+                    - events:ListRules
+                    - events:EnableRule
+                    - events:DisableRule
+                  Resource: !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/*"
+    # Dynamo DB required for Job Status update to API Gateway
+    JobStatusDynamoDbTable:
+      Type: "AWS::DynamoDB::Table"
+      Properties:
+        TableName: "${self:custom.project.service}-pipeline-jobstatus"
+        AttributeDefinitions:
+          - AttributeName: "jobId"
+            AttributeType: "S"
+        KeySchema:
+          - AttributeName: "jobId"
+            KeyType: "HASH"
+        TimeToLiveSpecification:
+          AttributeName: expiresAt
+          Enabled: true
+        ProvisionedThroughput:
+          ReadCapacityUnits: 5
+          WriteCapacityUnits: 5
+        Tags:
+          - Key: ResourceType
+            Value: DynamoDB
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "${self:provider.stage}"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Storage
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "nlaughlin@ckr.com"
+
+    # The following is the APIGW created that will be triggered by Jams then will start the ececution of the Step function
+    ApiGatewayRestApi:
+      Type: AWS::ApiGateway::RestApi
+      Properties:
+        Name: ${self:provider.stage}-CKE-${self:custom.project.name}
+    
+    JobRunnerApiKey:
+      Type: AWS::ApiGateway::ApiKey
+      Properties:
+        Name: jobRunnerApiKey-${self:custom.project.name}-${self:provider.stage}
+        Enabled: true
+        Description: "API Key to authenticate runapi script"
+        Value: "{% raw %}{{${self:custom.project.sharedSecretPrefix}.jobapi.STANDARD_API_KEY}}/{% endraw %}${self:custom.project.name}/${self:provider.stage}"
+    
+    JobRunnerUsagePlan:
+      Type: AWS::ApiGateway::UsagePlan
+      Properties:
+        UsagePlanName: CKE-${self:custom.project.name}-${self:provider.stage}
+        Description: "Usage plan for JAMS-triggered runapi endpoint"
+        ApiStages:
+          - ApiId:
+              Ref: ApiGatewayRestApi
+            Stage: ${self:provider.stage}
+        Throttle:
+          RateLimit: 100
+          BurstLimit: 200
+        Quota:
+          Limit: 5000
+          Offset: 2
+          Period: MONTH
+
+    JobRunnerUsagePlanKey:
+      Type: AWS::ApiGateway::UsagePlanKey
+      Properties:
+        KeyId:
+          Ref: JobRunnerApiKey
+        KeyType: API_KEY
+        UsagePlanId:
+          Ref: JobRunnerUsagePlan
+
+    ApiGatewayResourceJams:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Fn::GetAtt:
+            - ApiGatewayRestApi
+            - RootResourceId
+        PathPart: jams
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsStatus:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJams
+        PathPart: status
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsStatusProjectname:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJamsStatus
+        PathPart: ${self:custom.project.name}
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsRun:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJams
+        PathPart: "run"
+        RestApiId:
+          Ref: ApiGatewayRestApi
+    
+    ApiGatewayResourceJamsRunProjectName:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJamsRun
+        PathPart: ${self:custom.project.name}
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsStatusProjectnameJobid:
+      Type: "AWS::ApiGateway::Resource"
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJamsStatusProjectname
+        PathPart: "{jobId}"
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    # Creating the Post Method to Trigger the Step function
+    ApiGatewayMethodJamsStatusProjectnameGet:
+      Type: AWS::ApiGateway::Method
+      Properties:
+        HttpMethod: GET
+        RequestParameters:
+          method.request.path.jobId: true
+        AuthorizationType: NONE
+        ApiKeyRequired: true
+        ResourceId:
+          Ref: ApiGatewayResourceJamsStatusProjectnameJobid
+        RestApiId:
+          Ref: ApiGatewayRestApi
+        Integration:
+          Type: AWS
+          Credentials: "${self:custom.project.crossRoleAccount.arn}"
+          IntegrationHttpMethod: POST
+          Uri:
+            Fn::Join:
+              - ""
+              - - "arn:"
+                - Ref: AWS::Partition
+                - ":apigateway:"
+                - Ref: AWS::Region
+                - ":dynamodb:action/Query"
+          PassthroughBehavior: WHEN_NO_TEMPLATES
+          RequestParameters:
+            integration.request.path.jobId: method.request.path.jobId
+          RequestTemplates:
+            application/json:
+              Fn::Sub: |
+                {
+                  "TableName": "${self:custom.project.service}-pipeline-jobstatus",
+                  "KeyConditionExpression": "jobId=:v1",
+                  "ExpressionAttributeValues": {
+                      ":v1": {
+                          "S": "$util.urlDecode($input.params('jobId'))"
+                      }
+                  }
+                }
+          IntegrationResponses:
+            - StatusCode: 200
+              SelectionPattern: 200
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+              ResponseTemplates:
+                application/json: |
+                  #set($inputRoot = $input.path('$'))
+                  {
+                    "job": [
+                      #foreach($field in $inputRoot.Items) {
+                        "jobId": "$field.jobId.S",
+                        "jobStatus": "$field.jobStatus.S",
+                        "projectName": "$field.projectName.S",
+                        "createdAt": "$field.createdAt.N",
+                        "expiresAt": "$field.expiresAt.N"
+                      }#if($foreach.hasNext),#end
+                      #end
+                    ]
+                  }
+            - StatusCode: 400
+              SelectionPattern: 400
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+              ResponseTemplates: {}
+        MethodResponses:
+          - ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseModels: {}
+            StatusCode: 200
+          - ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseModels: {}
+            StatusCode: 400
+
+    ApiGatewayMethodJamsRunPost:
+      Type: AWS::ApiGateway::Method
+      Properties:
+        HttpMethod: POST
+        AuthorizationType: NONE
+        ApiKeyRequired: true
+        ResourceId:
+          Ref: ApiGatewayResourceJamsRunProjectName
+        RestApiId:
+          Ref: ApiGatewayRestApi
+        Integration:
+          Type: AWS
+          IntegrationHttpMethod: POST
+          Uri:
+            Fn::Sub: arn:${AWS::Partition}:apigateway:${AWS::Region}:states:action/StartSyncExecution
+          Credentials: "${self:custom.project.crossRoleAccount.arn}"
+          RequestTemplates:
+            application/json:
+              Fn::Sub: |
+                #set($input = $input.json('$'))
+                {
+                  "input": "$util.escapeJavaScript($input)",
+                  "stateMachineArn": "arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${self:custom.project.service}-stepfunc"
+                }
+          IntegrationResponses:
+            - StatusCode: 200
+              ResponseTemplates:
+                application/json: |
+                  #set($parsedPayload = $util.parseJson($input.json('$.output')))
+                  $parsedPayload
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+            - StatusCode: 400
+              ResponseTemplates: {}
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+        MethodResponses:
+          - StatusCode: 200
+            ResponseModels: {}
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: true
+          - StatusCode: 400
+            ResponseModels: {}
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: true
+
+    ApiGatewayStepFunctionRole:
+      Type: AWS::IAM::Role
+      Properties:
+        RoleName: ${self:custom.project.service}-apigw-role
+        AssumeRolePolicyDocument:
+          Version: "2012-10-17"
+          Statement:
+            - Effect: Allow
+              Principal:
+                Service: apigateway.amazonaws.com
+              Action: sts:AssumeRole
+        Policies:
+          - PolicyName: AllowStartExecution
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action: 
+                    - states:StartExecution
+                  Resource: 
+                    - !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:stateMachine:${self:custom.project.service}-stepfunc
+    # LogGroup required for Stepfunc
+    StepFuncLogGroup:
+      Type: "AWS::Logs::LogGroup"
+      Properties:
+        LogGroupName:
+          Fn::Join:
+            - ""
+            - - /aws/standard-stepfunction/
+              - ${self:custom.project.service}
+              - "-"
+              - "stepfunc"
+        Tags:
+          - Key: ResourceType
+            Value: LogGroup
+          - Key: Project
+            Value: "${self:custom.project.name}"
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "${self:provider.stage}"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Logging
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: nlaughlin@ckr.com
+
+    # Log group policy for the step function
+    StepFuncLogGroupPolicy:
+      Type: AWS::Logs::ResourcePolicy
+      Properties:
+        PolicyName: AllowStepFunctionsLogging
+        PolicyDocument: 
+          !Sub |
+            {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Principal": {
+                    "Service": "states.amazonaws.com"
+                  },
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/express-stepfunction/${self:custom.project.service}-stepfunc*"
+                }
+              ]
+            }
+    # FIXME: Rest of the Cloudformation goes here
+

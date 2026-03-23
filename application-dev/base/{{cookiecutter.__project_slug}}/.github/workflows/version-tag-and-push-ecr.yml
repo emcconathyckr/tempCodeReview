@@ -1,0 +1,145 @@
+{% raw %}
+name: Semantic Version & Push to ECR
+
+on:
+  push:
+    branches:
+      - IN-*
+      - feat*
+      - DEV
+      - TEST
+      - main
+
+jobs:
+  push-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: write
+
+    env:
+      AWS_REGION: us-east-2
+{% endraw %}      PROJECT_NAME: {{ cookiecutter.__project_slug }}
+{% raw %}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Get Next Version
+        id: semver
+        uses: paulhatch/semantic-version@v6.0.0
+        with:
+          tag_prefix: "v"
+          major_pattern: "(MAJOR)"
+          minor_pattern: "(MINOR)"
+          format: "${major}.${minor}.${patch}"
+          version_format: "${major}.${minor}.${patch}${{ github.ref_name == 'main' && '' || format('-{0}', github.ref_name) }}"
+
+      # Create Git Tag in GHub Repository
+      - name: Push Git Tag
+        run: |
+          TAG_NAME="v${{ steps.semver.outputs.version }}"
+
+          # Check if the tag already exists on the remote (origin)
+          if git ls-remote --tags origin | grep -q "refs/tags/${TAG_NAME}$"; then
+            echo "Tag ${TAG_NAME} already exists on remote. Skipping Tag Push to GitHub."
+          else
+            echo "Tag ${TAG_NAME} does not exist. Creating and pushing..."
+            git tag "$TAG_NAME"
+            git push origin "$TAG_NAME"
+          fi
+
+      # AWS Creds login into ECR etc
+      - name: Set AWS Account ID Based on Branch
+        id: set-account
+        run: |
+          case "${{ github.ref_name }}" in
+            IN-*)
+              echo "AWS_ACCOUNT_ID=${{ secrets.AWS_ACCOUNT_ID_DEV }}" >> $GITHUB_ENV
+              ;;
+            feat*)
+              echo "AWS_ACCOUNT_ID=${{ secrets.AWS_ACCOUNT_ID_DEV }}" >> $GITHUB_ENV
+              ;;
+            DEV)
+              echo "AWS_ACCOUNT_ID=${{ secrets.AWS_ACCOUNT_ID_DEV }}" >> $GITHUB_ENV
+              ;;
+            TEST|test)
+              echo "AWS_ACCOUNT_ID=${{ secrets.AWS_ACCOUNT_ID_TEST }}" >> $GITHUB_ENV
+              ;;
+            main)
+              echo "AWS_ACCOUNT_ID=${{ secrets.AWS_ACCOUNT_ID_PROD }}" >> $GITHUB_ENV
+              ;;
+            *)
+              echo "Invalid branch name: ${{ github.ref_name }}"
+              exit 1
+              ;;
+          esac
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/cross-account-role-serverless-deployment
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Ensure ECR repo exists
+        run: |
+          REPO_NAME=cke-integrations-imagerepo-${{ env.PROJECT_NAME }}
+          BRANCH=${{ github.ref_name }}
+          case "$BRANCH" in
+            main)
+              ENVIRONMENT="prod"
+              ;;
+            TEST)
+              ENVIRONMENT="test"
+              ;;
+            DEV)
+              ENVIRONMENT="dev"
+              ;;
+            feat*)
+              ENVIRONMENT="dev"
+              ;;
+            IN-*)
+              ENVIRONMENT="dev"
+              ;;
+            *)
+            ENV="dev"
+            ;;
+          esac
+          if ! aws ecr describe-repositories --repository-names $REPO_NAME >/dev/null 2>&1; then
+            echo "ECR repo $REPO_NAME not found. Creating..."
+            aws ecr create-repository --repository-name $REPO_NAME \
+              --tags \
+                Key=ResourceType,Value=ECR \
+                Key=Project,Value=$REPO_NAME \
+                Key=Owner,Value=CorporateApplications \
+                Key=ProjectExpiration,Value=12/31/9999 \
+                Key=CostCenter,Value=CorporateApplications \
+                Key=Environment,Value=$ENVIRONMENT \
+                Key=SupportPartner,Value=AWS \
+                Key=Function,Value=Compute \
+                Key=Team,Value=Integrations \
+                Key=CreatedBy,Value=${{ github.event.inputs.user_email }}
+          else
+            echo "ECR repo $REPO_NAME already exists."
+          fi
+
+      - name: Build, tag, and push image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: cke-integrations-imagerepo-${{ env.PROJECT_NAME }}
+          NEW_VERSION: ${{ steps.semver.outputs.version || github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$NEW_VERSION .
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$NEW_VERSION
+          # Also push 'latest' tag for the specific environment
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$NEW_VERSION $ECR_REGISTRY/$ECR_REPOSITORY:latest-${{ github.ref_name }}
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest-${{ github.ref_name }}
+          echo "Image pushed: $ECR_URI"
+{% endraw %}

@@ -1,0 +1,18 @@
+{
+    "project_name": "project-name",
+    "__project_slug": "{{ cookiecutter.project_name.lower().replace(' ', '').replace('-', '')[:20] }}",
+    "__project_seed": "{{ random_ascii_string(12) }}",
+    "project_description": "A Python application with modern python testing, tooling, and heavily enforced standards.",
+    "project_repo": "AWS-{{ cookiecutter.__project_slug }}",
+    "project_author": "your-email@ckr.com",
+    "__project_python_version": "3.12",
+    "__project_pipeline": "Fargate",
+    "__project_dockerfile": "Dockerfile",
+    "__project_servicename": "CKE-integrations-{{ cookiecutter.__project_slug }}",
+    "__prompts__": {
+        "project_name": "Enter the name of your project (will be cleaned and capped to 20 chars)",
+        "project_description": "Enter a project description",
+        "project_repo": "Enter the exact repository name (GitHub repo)",
+        "project_author": "Enter youremail@ckr.com"
+    }
+}

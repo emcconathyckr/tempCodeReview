@@ -1,0 +1,6 @@
+{
+  "dev.source.SOURCE_HOST": "XXXXXXXX",
+  "dev.source.SOURCE_PORT": "22",
+  "dev.source.SOURCE_USERNAME": "XXXXXXXX",
+  "dev.source.SOURCE_PASSWORD": "XXXXXXXX"
+}

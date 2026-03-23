@@ -1,0 +1,6 @@
+{
+    "template": [
+        "base-app (./application-dev/base)",
+        "future-app (./application-dev/future)"
+    ]
+}

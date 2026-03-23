@@ -1,0 +1,11 @@
+{
+    "project_name": "Enter your project name",
+    "__project_slug": "{{ cookiecutter.project_name.lower().replace(' ', '').replace('-', '')[:20] }}",
+    "__project_seed": "{{ random_ascii_string(12) }}",
+    "__project_pipeline": "lambda-stepfunction",
+    "project_python_version":["3.12", "3.11"],
+    "project_nodejs_version":["20", "18"],
+    "project_description": "Pipeline to extract data from source and load to snowflake",
+    "project_repo": "enter-your-AWS-Repo",
+    "project_author": "enter-your-email@ckr.com"
+}

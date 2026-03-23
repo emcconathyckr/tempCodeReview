@@ -1,0 +1,34 @@
+{
+    "template": {
+        "serverless-pipeline": {
+            "path": "./serverless-app/pipeline",
+            "title": "Pipeline",
+            "description": "An base pipeline, containing only basic CICD requirements and the skeleton of a Lambda function."
+        },
+        "serverless-pipeline-kinesis-firehose": {
+            "path": "./serverless-app/pipeline-kinesis-firehose",
+            "title": "Pipeline Kinesis Firehose",
+            "description": "An pipeline using Kinesis and Firehose to extract data to Snowflake."
+        },
+        "serverless-pipeline-lambda-firehose": {
+            "path": "./serverless-app/pipeline-lambda-firehose",
+            "title": "Pipeline Lambda Firehose",
+            "description": "An pipeline using AWS Lambda and Firehose to extract data to Snowflake."
+        },
+        "serverless-pipeline-lambda-s3": {
+            "path": "./serverless-app/pipeline-lambda-s3",
+            "title": "Pipeline Lambda S3",
+            "description": "An pipeline using AWS Lambda to extract data to S3."
+        },
+        "serverless-pipeline-lambda-stepfunction": {
+            "path": "./serverless-app/pipeline-lambda-stepfunction",
+            "title": "Pipeline Lambda Stepfunction",
+            "description": "An pipeline using AWS Lambda and Step Functions to extract data to Snowflake."
+        },
+        "serverless-pipeline-lambda-stepfunction-fargate": {
+            "path": "./serverless-app/pipeline-lambda-stepfunction-fargate",
+            "title": "Pipeline Lambda Stepfunction Fargate",
+            "description": "A pipeline using AWS Lambda, Step Functions and Fargate Tasks to pull data, call an API and push data back to Snowflake."
+        }
+    }
+}

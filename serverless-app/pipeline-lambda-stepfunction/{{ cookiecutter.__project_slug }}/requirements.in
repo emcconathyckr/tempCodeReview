@@ -1,0 +1,5 @@
+boto3
+paramiko
+python-decouple
+requests
+snowflake-connector-python

@@ -1,0 +1,286 @@
+# Serveless Framework Config
+service: ${self:custom.project.service}
+frameworkVersion: "3"
+
+# Custom user defined fields and plugin support
+custom:
+  project:
+    # General Project Configs
+    company: CKE
+    team: integrations
+    pipeline: {{ cookiecutter.__project_pipeline }}
+    name: {{ cookiecutter.__project_slug }}
+    service: ${self:custom.project.company}-${self:custom.project.team}-${self:custom.project.name}
+    description: {{ cookiecutter.project_description }}
+    pyenv: {{ cookiecutter.project_python_version }}
+
+    # Construct the name of the secrets using the above variables
+    sharedSecretName: ${self:custom.project.company}/${self:custom.project.team}/pipeline/shared/flatconfig
+    uniqueSecretName: ${self:custom.project.company}/${self:custom.project.team}/pipeline/unique/${self:custom.project.name}/config
+  
+    # Prefix for the entire secrets manager resolved string
+    sharedSecretPrefix: "resolve:secretsmanager:${self:custom.project.sharedSecretName}:SecretString:${self:provider.stage}"
+    uniqueSecretPrefix: "resolve:secretsmanager:${self:custom.project.uniqueSecretName}:SecretString:${self:provider.stage}"
+
+    crossRoleAccount:
+      id: "{{${self:custom.project.sharedSecretPrefix}.crossroleaccount.ID}}"
+      name: "{{${self:custom.project.sharedSecretPrefix}.crossroleaccount.NAME}}"
+      arn: "arn:aws:iam::${self:custom.project.crossRoleAccount.id}:role/${self:custom.project.crossRoleAccount.name}"
+
+  betterCredentials:
+    enable: true
+
+  # Python specific lambda packaging requirements
+  pythonRequirements:
+    useDownloadCache: false
+    useStaticCache: false
+    slim: true
+    layer: true
+    pipCmdExtraArgs:
+      - "--platform manylinux2014_x86_64"
+      - "--only-binary=:all:"
+
+# Plugins need for certain serverless functions
+plugins:
+  - serverless-better-credentials
+  - serverless-plugin-resource-tagging
+  - serverless-plugin-utils
+  - serverless-python-requirements
+  - serverless-stack-output
+
+# Configure way the lambda function packaged
+package:
+  individually: true
+  excludeDevDependencies: true
+  patterns:
+    - "!*/**"
+    - "!*.json"
+    - "!*.env"
+    - "!*.env.example"
+    - "!*.md"
+    - "!*.in"
+    - "!*.txt"
+    - "!*.sh"
+    - "!*.yml"
+    - "!./src/tests/*/**"
+    - "!Makefile"
+
+# Configure AWS provider settings and lambda environment vars
+provider:
+  name: aws
+  runtime: "python${self:custom.project.pyenv}"
+  stage: ${opt:stage, 'dev'}
+  region: ${opt:region, 'us-east-2'}
+  memorySize: 512
+  timeout: 900 # Lambda Max 15 minute timeout in secs
+  environment:
+    DEPLOY_ENV: ${self:provider.stage}
+    LOGLEVEL: INFO
+    ETL_DYNAMODB_TABLE: "${self:custom.project.service}-pipeline-jobstatus"
+    PROJECT_NAME: ${self:custom.project.name}
+    # Avoid exposing sensitive secrets, use Secrets Manager name path
+    SECRETNAME_SHARED: ${self:custom.project.sharedSecretName}
+    SECRETNAME_UNIQUE: ${self:custom.project.uniqueSecretName}
+  iam:
+    role: ${self:custom.project.crossRoleAccount.arn}
+  apiGateway:
+    description: "API triggered by JAMS job to run pipeline and get job status"
+    apiKeys:
+      - name: jobRunnerApiKey${self:custom.project.name}${self:provider.stage}
+        value: "{{${self:custom.project.sharedSecretPrefix}.jobapi.STANDARD_API_KEY}}${self:custom.project.name}${self:provider.stage}"
+        description: "API Key to authenticate runapi script"
+    usagePlan:
+      quota:
+        limit: 5000
+        offset: 2
+        period: MONTH
+      throttle:
+        burstLimit: 200
+        rateLimit: 100
+  stackTags:
+    ResourceType: "{{ cookiecutter.__project_pipeline }}"
+    Project: ${self:custom.project.name}
+    Owner: "Corporate Applications"
+    ProjectExpiration: "12/31/9999"
+    CostCenter: "Corporate Applications"
+    Environment: "${self:provider.stage}"
+    SupportPartner: "AWS"
+    Function: "Compute"
+    Team: "Integrations"
+    CreatedBy: "{{ cookiecutter.project_author }}"
+    DeployDate: ${param:deployDate}
+    # Change Tag DeployDate which will force a redeploy each time eg.: on config changes
+
+# Lambda function definitions
+functions:
+  extractData:
+    # Create HTTP endpoint as event source
+    events:
+      - http:
+          method: POST
+          path: jams/run/${self:custom.project.name}
+          private: true
+          cors:
+            origin:
+              - "*"
+            headers:
+              - Content-Type
+              - X-Api-Key
+    name: ${self:custom.project.service}-extractdata
+    handler: src.extract_handler.lambda_handler
+    description: "Extract data from source"
+    layers:
+      - Ref: PythonRequirementsLambdaLayer
+    package:
+      patterns:
+        - ./src/extract_handler.py
+        - ./src/helper.py
+        - ./src/config.py
+        - ./src/secret_config.py
+        - ./src/logger.py
+        - ./src/__init__.py
+
+# Use Cloudformation to provision additional resources below
+resources:
+  Resources:
+    # Dynamo DB required for Job Status update to API Gateway
+    JobStatusDynamoDbTable:
+      Type: "AWS::DynamoDB::Table"
+      Properties:
+        TableName: "${self:custom.project.service}-pipeline-jobstatus"
+        AttributeDefinitions:
+          - AttributeName: "jobId"
+            AttributeType: "S"
+        KeySchema:
+          - AttributeName: "jobId"
+            KeyType: "HASH"
+        TimeToLiveSpecification:
+          AttributeName: expiresAt
+          Enabled: true
+        ProvisionedThroughput:
+          ReadCapacityUnits: 5
+          WriteCapacityUnits: 5
+        Tags:
+          - Key: ResourceType
+            Value: DynamoDB
+          - Key: Project
+            Value: ${self:custom.project.name}
+          - Key: Owner
+            Value: Corporate Applications
+          - Key: ProjectExpiration
+            Value: 12/31/9999
+          - Key: CostCenter
+            Value: Corporate Applications
+          - Key: Environment
+            Value: "${self:provider.stage}"
+          - Key: SupportPartner
+            Value: AWS
+          - Key: Function
+            Value: Storage
+          - Key: Team
+            Value: Integrations
+          - Key: CreatedBy
+            Value: "{{ cookiecutter.project_author }}"
+
+    ApiGatewayResourceJamsStatus:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJams
+        PathPart: status
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsStatusProjectname:
+      Type: AWS::ApiGateway::Resource
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJamsStatus
+        PathPart: ${self:custom.project.name}
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayResourceJamsStatusProjectnameJobid:
+      Type: "AWS::ApiGateway::Resource"
+      Properties:
+        ParentId:
+          Ref: ApiGatewayResourceJamsStatusProjectname
+        PathPart: "{jobId}"
+        RestApiId:
+          Ref: ApiGatewayRestApi
+
+    ApiGatewayMethodJamsStatusProjectnameGet:
+      Type: AWS::ApiGateway::Method
+      Properties:
+        HttpMethod: GET
+        RequestParameters:
+          method.request.path.jobId: true
+        AuthorizationType: NONE
+        ApiKeyRequired: true
+        ResourceId:
+          Ref: ApiGatewayResourceJamsStatusProjectnameJobid
+        RestApiId:
+          Ref: ApiGatewayRestApi
+        Integration:
+          Type: AWS
+          Credentials: "${self:custom.project.crossRoleAccount.arn}"
+          IntegrationHttpMethod: POST
+          Uri:
+            Fn::Join:
+              - ""
+              - - "arn:"
+                - Ref: AWS::Partition
+                - ":apigateway:"
+                - Ref: AWS::Region
+                - ":dynamodb:action/Query"
+          PassthroughBehavior: WHEN_NO_TEMPLATES
+          RequestParameters:
+            integration.request.path.jobId: method.request.path.jobId
+          RequestTemplates:
+            application/json:
+              Fn::Sub: |
+                {
+                  "TableName": "${self:custom.project.service}-pipeline-jobstatus",
+                  "KeyConditionExpression": "jobId=:v1",
+                  "ExpressionAttributeValues": {
+                      ":v1": {
+                          "S": "$util.urlDecode($input.params('jobId'))"
+                      }
+                  }
+                }
+          IntegrationResponses:
+            - StatusCode: 200
+              SelectionPattern: 200
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+              ResponseTemplates:
+                application/json: |
+                  #set($inputRoot = $input.path('$'))
+                  {
+                    "job": [
+                      #foreach($field in $inputRoot.Items) {
+                        "jobId": "$field.jobId.S",
+                        "jobStatus": "$field.jobStatus.S",
+                        "projectName": "$field.projectName.S",
+                        "createdAt": "$field.createdAt.N",
+                        "expiresAt": "$field.expiresAt.N"
+                      }#if($foreach.hasNext),#end
+                      #end
+                    ]
+                  }
+            - StatusCode: 400
+              SelectionPattern: 400
+              ResponseParameters:
+                method.response.header.Access-Control-Allow-Origin: "'*'"
+              ResponseTemplates: {}
+        MethodResponses:
+          - ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseModels: {}
+            StatusCode: 200
+          - ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseModels: {}
+            StatusCode: 400
+
+    # FIXME: Rest of the Cloudformation goes here

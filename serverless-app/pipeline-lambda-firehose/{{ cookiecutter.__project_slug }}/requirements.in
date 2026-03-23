@@ -1,0 +1,6 @@
+aiohttp
+asyncstdlib
+boto3
+python-decouple
+requests
+

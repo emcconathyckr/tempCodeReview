@@ -1,0 +1,28 @@
+{
+    "statusCode": 200,
+    "headers": {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*"
+    },
+    "body": {
+        "detail-type": "runJob",
+        "source": "JAMSscheduler",
+        "job": {
+            "type": "AWS {{ cookiecutter.__project_pipeline }}",
+            "history": [
+                "extract.{{ cookiecutter.__project_seed }}.succeeded",
+                "load.{{ cookiecutter.__project_seed }}.succeeded"
+            ],
+            "id": "00xxxx00-x00x-00xx-xx00-{{ cookiecutter.__project_seed }}"
+        },
+        "detail": {
+            "action": "run",
+            "statusCode": 200,
+            "errors": [],
+            "body": {
+                "result": 1
+            }
+        }
+    },
+    "isBase64Encoded": false
+}

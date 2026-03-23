@@ -1,0 +1,27 @@
+{ 
+  "__comment": "Use this as a tempalte when creating the task definition for your fargate container",
+  "family": "name of task",
+  "taskRoleArn": "arn:aws:iam::853641056903:role/CKE-FargateTaskRole",
+  "executionRoleArn": "arn:aws:iam::853641056903:role/CKE-FargateExecutionRole",
+  "networkMode": "awsvpc",
+  "containerDefinitions": [
+    {
+      "name": "name of container",
+      "image": "image",
+      "cpu": 4096,
+      "memory": 8192,
+      "essential": true,
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/name of task",
+          "awslogs-region": "us-east-2",
+          "awslogs-stream-prefix": "ecs"
+        }
+      }
+    }
+  ],
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "4096",
+  "memory": "8192"
+}

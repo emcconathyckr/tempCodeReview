@@ -1,0 +1,14 @@
+{
+    "detail-type": "runJob",
+    "source": "JAMSscheduler",
+    "job": {
+        "type": "AWS {{ cookiecutter.__project_pipeline }}",
+        "history": [],
+        "id": "00xxxx00-x00x-00xx-xx00-{{ cookiecutter.__project_seed }}"
+    },
+    "detail": {
+        "action": "invalid-run-action",
+        "statusCode": 200,
+        "errors": []
+    }
+}

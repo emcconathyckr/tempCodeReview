@@ -1,0 +1,19 @@
+{
+    "detail-type": "runJob",
+    "source": "JAMSscheduler",
+    "job": {
+        "type": "AWS {{ cookiecutter.__project_pipeline }}",
+        "history": [
+            "extract.{{ cookiecutter.__project_seed }}.skipped",
+            "load.{{ cookiecutter.__project_seed }}.skipped"
+        ],
+        "id": "00xxxx00-x00x-00xx-xx00-{{ cookiecutter.__project_seed }}"
+    },
+    "detail": {
+        "action": "run",
+        "statusCode": 500,
+        "errors": [
+            "Unexpected error"
+        ]
+    }
+}
