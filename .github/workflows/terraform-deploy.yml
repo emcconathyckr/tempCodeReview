@@ -1,0 +1,248 @@
+name: Terraform-Deploy
+run-name: >
+  terraform-deploy |
+  ${{ inputs.project }} |
+  ${{ inputs.environment }} |
+  ${{ inputs.action }} |
+  ${{ inputs.version_tag }}
+
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Select the project to deploy"
+        required: true
+        type: choice
+        options:
+          - AWS-Emplifi
+          - AWS-Punchh
+          - aws-transunion-customer-data
+          - shared-resources
+          - terraform-infrastructure
+      environment:
+        description: "Select the environment to deploy to"
+        required: true
+        type: choice
+        options:
+          - dev
+          - test
+          - prod
+      version_tag:
+        description: "Git tag to deploy (e.g. main-v1.4.2)"
+        required: true
+        type: string
+      action:
+        description: "Choose Terraform action"
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+
+
+permissions:
+  contents: read
+  id-token: write
+  pull-requests: write
+
+env:
+  TF_VERSION: 1.14.0
+
+jobs:
+  terraform:
+    name: Deploy ${{ inputs.project }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+
+    # prevent collision with other deploys or imports
+    concurrency:
+      group: terraform-${{ inputs.project }}-${{ inputs.environment }}
+      cancel-in-progress: false
+
+    env:
+      TF_WORKING_DIR: ./projects/${{ inputs.project }}
+      TF_VERSION: 1.14.0
+      TF_ACTION: ${{ inputs.action }}
+      AWS_REGION: us-east-2
+      SERVICE: ${{ inputs.project }}
+      ENVIRONMENT: ${{ inputs.environment }}
+      DDB_TABLE: cke-integrations-deployment-history
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository at tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version_tag }}
+
+      - name: Set deployment metadata
+        id: metadata
+        run: |
+          VERSION=${{ inputs.version_tag }}
+          TIMESTAMP="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+          echo "TIMESTAMP=$TIMESTAMP" >> $GITHUB_ENV
+          echo "COMMIT_SHA=${GITHUB_SHA::7}" >> $GITHUB_ENV
+          echo "SERVICE_ENV=${SERVICE}-${ENVIRONMENT}" >> $GITHUB_ENV
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      # ----------------------------------------------------------
+      # CACHE: Terraform plugins + .terraform directory
+      # ----------------------------------------------------------
+      - name: Cache Terraform
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.terraform.d/plugin-cache
+            ${{ env.TF_WORKING_DIR }}/.terraform
+          key: ${{ runner.os }}-tf-${{ env.TF_VERSION }}-${{ hashFiles('**/*.tf') }}
+          restore-keys: |
+            ${{ runner.os }}-tf-${{ env.TF_VERSION }}-
+
+      - name: Set AWS Account ID Based on Branch
+        id: set-account
+        run: |
+          case "${{ inputs.environment }}" in
+            dev)
+              echo "AWS_ACCOUNT_ID=853641056903" >> $GITHUB_ENV
+              ;;
+            test)
+              echo "AWS_ACCOUNT_ID=814214226142" >> $GITHUB_ENV
+              ;;
+            prod)
+              echo "AWS_ACCOUNT_ID=903063718783" >> $GITHUB_ENV
+              ;;
+            *)
+              echo "Invalid environment: ${{ inputs.environment }}"
+              exit 1
+              ;;
+          esac
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/cross-account-role-serverless-deployment
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install zip
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      - name: Install Python zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pip zip
+
+      - name: Mark deployment IN_PROGRESS in SSM
+        if: env.TF_ACTION == 'apply'
+        run: |
+          aws ssm put-parameter \
+            --name "/deployments/${SERVICE}/${ENVIRONMENT}" \
+            --type SecureString \
+            --overwrite \
+            --value "{
+              \"version\": \"${VERSION}\",
+              \"status\": \"IN_PROGRESS\",
+              \"deployed_at\": \"${TIMESTAMP}\",
+              \"pipeline\": \"github-actions\",
+              \"commit\": \"${COMMIT_SHA}\"
+            }"
+      - name: Insert deployment history (IN_PROGRESS)
+        if: env.TF_ACTION == 'apply'
+        run: |
+          aws dynamodb put-item \
+            --table-name "${DDB_TABLE}" \
+            --item "{
+              \"service_env\": {\"S\": \"${SERVICE_ENV}\"},
+              \"deployed_at\": {\"S\": \"${TIMESTAMP}\"},
+              \"service\": {\"S\": \"${SERVICE}\"},
+              \"environment\": {\"S\": \"${ENVIRONMENT}\"},
+              \"version\": {\"S\": \"${VERSION}\"},
+              \"commit\": {\"S\": \"${COMMIT_SHA}\"},
+              \"status\": {\"S\": \"IN_PROGRESS\"},
+              \"pipeline\": {\"S\": \"github-actions\"}
+            }"
+
+      - name: Terraform Init
+        run: |
+          rm -rf .terraform .terraform.lock.hcl
+          terraform init -reconfigure \
+            -backend-config=./config/${{ inputs.environment }}.config
+          
+      - name: Terraform Format
+        run: terraform fmt -check
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -var-file=./environments/${{ inputs.environment }}/${{ inputs.environment }}.tfvars -out=tfplan
+
+      - name: Terraform Apply
+        if: ${{ inputs.action == 'apply' }}
+        run: terraform apply -input=false -auto-approve tfplan
+
+      - name: Mark deployment SUCCESS in SSM
+        if: success() && env.TF_ACTION == 'apply'
+        run: |
+          aws ssm put-parameter \
+            --name "/deployments/${SERVICE}/${ENVIRONMENT}" \
+            --type SecureString \
+            --overwrite \
+            --value "{
+              \"version\": \"${VERSION}\",
+              \"status\": \"SUCCESS\",
+              \"deployed_at\": \"${TIMESTAMP}\",
+              \"pipeline\": \"github-actions\",
+              \"commit\": \"${COMMIT_SHA}\"
+            }"
+      - name: Mark deployment SUCCESS in DynamoDB
+        if: success() && env.TF_ACTION == 'apply'
+        run: |
+          aws dynamodb update-item \
+            --table-name "${DDB_TABLE}" \
+            --key "{
+              \"service_env\": {\"S\": \"${SERVICE_ENV}\"},
+              \"deployed_at\": {\"S\": \"${TIMESTAMP}\"}
+            }" \
+            --update-expression "SET #s = :success" \
+            --expression-attribute-names "{\"#s\": \"status\"}" \
+            --expression-attribute-values "{\":success\": {\"S\": \"SUCCESS\"}}"
+      - name: Mark deployment FAILED in SSM
+        if: failure() && env.TF_ACTION == 'apply'
+        run: |
+          aws ssm put-parameter \
+            --name "/deployments/${SERVICE}/${ENVIRONMENT}" \
+            --type SecureString \
+            --overwrite \
+            --value "{
+              \"version\": \"${VERSION}\",
+              \"status\": \"FAILED\",
+              \"deployed_at\": \"${TIMESTAMP}\",
+              \"pipeline\": \"github-actions\",
+              \"commit\": \"${COMMIT_SHA}\"
+            }"
+      - name: Mark deployment FAILED in DynamoDB
+        if: failure() && env.TF_ACTION == 'apply'
+        run: |
+          aws dynamodb update-item \
+            --table-name "${DDB_TABLE}" \
+            --key "{
+              \"service_env\": {\"S\": \"${SERVICE_ENV}\"},
+              \"deployed_at\": {\"S\": \"${TIMESTAMP}\"}
+            }" \
+            --update-expression "SET #s = :failed, error_message = :err" \
+            --expression-attribute-names "{\"#s\": \"status\"}" \
+            --expression-attribute-values "{
+              \":failed\": {\"S\": \"FAILED\"},
+              \":err\": {\"S\": \"Terraform apply failed\"}
+            }"
+
+

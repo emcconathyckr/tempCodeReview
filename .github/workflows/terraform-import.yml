@@ -1,0 +1,131 @@
+name: Terraform-Import
+run-name: "${{ inputs.project }}-${{ inputs.environment }}-terraform-import"
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Select project to import into Terraform state"
+        required: true
+        type: choice
+        options:
+          - terraform-infrastructure
+          - AWS-Punchh
+
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - dev
+          - test
+          - prod
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  TF_VERSION: 1.14.0
+  AWS_REGION: us-east-2
+
+jobs:
+
+  terraform-import:
+    name: Import resources into Terraform state
+    runs-on: ubuntu-latest
+
+    # Prevent imports colliding with deploys or other imports
+    concurrency:
+      group: terraform-${{ inputs.project }}-${{ inputs.environment }}
+      cancel-in-progress: false
+
+    env:
+      TF_WORKING_DIR: ./projects/${{ inputs.project }}
+      ENVIRONMENT: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Set AWS Account ID Based on Branch
+        id: set-account
+        run: |
+          case "${{ inputs.environment }}" in
+            dev)
+              echo "AWS_ACCOUNT_ID=853641056903" >> $GITHUB_ENV
+              ;;
+            test)
+              echo "AWS_ACCOUNT_ID=814214226142" >> $GITHUB_ENV
+              ;;
+            prod)
+              echo "AWS_ACCOUNT_ID=903063718783" >> $GITHUB_ENV
+              ;;
+            *)
+              echo "Invalid environment: ${{ inputs.environment }}"
+              exit 1
+              ;;
+          esac
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/cross-account-role-serverless-deployment
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install zip
+        run: sudo apt-get update && sudo apt-get install -y zip
+
+      - name: Install Python zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pip zip
+
+      - name: Create dummy Lambda zip for import
+        run: |
+          cd ../../modules/lambda/
+          mkdir build/
+          touch build/dummy.txt      # create a real empty file for importing
+          zip -j build/dummy.zip build/dummy.txt
+
+      - name: Terraform Init
+        run: |
+          terraform init \
+            -backend-config=./config/${ENVIRONMENT}.config
+
+      - name: Terraform Validate
+        run: terraform validate
+
+
+      - name: Verify import IDs file exists
+        run: |
+          IMPORT_FILE="./scripts/environments/${ENVIRONMENT}_import_ids.json"
+
+          if [ ! -f "$IMPORT_FILE" ]; then
+            echo "Import file not found: $IMPORT_FILE"
+            exit 1
+          fi
+
+          echo "Found import file: $IMPORT_FILE"
+
+      # ----------------------------------------------------------
+      # Run Imports
+      # ----------------------------------------------------------
+      - name: Run Terraform Imports
+        run: |
+          chmod +x ./scripts/run_imports.sh
+          ./scripts/run_imports.sh ${ENVIRONMENT}
+
+      - name: Terraform Plan (sanity check)
+        run: |
+          terraform plan \
+            -var-file=./environments/${ENVIRONMENT}/${ENVIRONMENT}.tfvars
